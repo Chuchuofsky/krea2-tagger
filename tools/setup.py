@@ -31,6 +31,8 @@ except ImportError:
 
 VENV = ROOT / ".venv-pixai-gpu"
 TOKENIZER = ROOT / "models" / "t5_tokenizer" / "tokenizer.json"
+# Krea 2 的 Qwen3-VL 编码器同套 BPE；用它核算 512 硬预算
+QWEN_TOKENIZER = ROOT / "models" / "qwen_tokenizer" / "tokenizer.json"
 REQUIREMENTS = ROOT / "tools" / "requirements.txt"
 MODEL_FILES = tuple(MODEL_HASHES)
 MIN_TOKENIZER_BYTES = 1_000_000
@@ -173,6 +175,15 @@ def collect_problems(py: Path, require_venv: bool) -> list[str]:
     elif TOKENIZER.stat().st_size < MIN_TOKENIZER_BYTES:
         problems.append(f"{TOKENIZER.relative_to(ROOT)} 大小可疑，请重新 clone 仓库")
 
+    # Krea 2（默认目标）用 Qwen3-VL 编码器，512 是硬截断，必须有分词器才能卡预算
+    if not QWEN_TOKENIZER.exists():
+        problems.append(
+            f"缺 Krea 2 分词器：{QWEN_TOKENIZER.relative_to(ROOT)}（本该随 clone 一起下来）——"
+            f"缺它就无法核算 512 预算；可临时设 KREA2_TOKENIZER 指向任意 Qwen tokenizer.json"
+        )
+    elif QWEN_TOKENIZER.stat().st_size < MIN_TOKENIZER_BYTES:
+        problems.append(f"{QWEN_TOKENIZER.relative_to(ROOT)} 大小可疑，请重新 clone 仓库")
+
     return problems
 
 
@@ -198,9 +209,13 @@ def print_report(py: Path, problems: list[str], *, show_next_step: bool) -> int:
     print("就绪。")
     print(RULE)
     if show_next_step:
-        print("打标 + 校验：")
+        print("打标（测量，不是成品）：")
         print(f'  & "{py}" "{ROOT / "tools" / "pixai_tagger.py"}" <图片> `')
         print(f"      --device {BACKEND} --general 0.17 --character 0.27 --json > .work/run.json")
+        print("Krea 2 成品校验（六段式 + 结尾定妆句，退出码 0 才算通过）：")
+        print(f'  & "{py}" "{ROOT / "tools" / "anima_validate.py"}" '
+              f'--target krea2 --style auroral --nl-file .work/krea2-prompt.txt')
+        print("Anima 标签流（仅在明确要求时）：")
         print(f'  & "{py}" "{ROOT / "tools" / "anima_validate.py"}" --tagger-json .work/run.json')
     return 0
 

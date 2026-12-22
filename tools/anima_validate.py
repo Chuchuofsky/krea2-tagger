@@ -5,15 +5,28 @@
   * 机械可判定的（大小写 / 下划线 / 分隔符 / 上位词折叠 / token 预算）→ 直接给修正结果
   * 需要看图的语义冲突（发饰颜色到底是蓝还是紫）→ **只标记**，把决定权交回看图的那一步
 
+    **两套目标**（--target；不指定时按输入自动选）：
+
+    * `krea2`（**默认产出目标**）：纯英文自然语言，Qwen3-VL 分词器计 512 **硬**预算；
+    * `anima`（旧通道）：Danbooru 标签流 ＋ 末尾 NL，T5 分词器计 512 参考预算。
+
+    自动选择规则：只给了 `--nl` / `--nl-file`（没有 tag 输入）→ 按 krea2 校验；
+    给了 `--tags` 或 `--tagger-json` → 按 anima 校验。
+
 用法:
+    # —— Krea 2（反推 / 创作 / 扩写三支都用这个）——
+    python anima_validate.py --target krea2 --nl-file .work/krea2-prompt.txt
+    python anima_validate.py --target krea2 --nl "A girl in a translucent raincoat, ..."
+    # 想让"不受长度限制"的稿子通过（仍查形式问题）
+    python anima_validate.py --target krea2 --nl-file long.txt --no-token-limit
+
+    # —— Anima 双通道（仅在用户明确要求 tag 流时）——
     # 直接吃 pixai_tagger.py 的 --json 输出
     python anima_validate.py --tagger-json run.json
     # 或给一个逗号分隔的 tag 串
     python anima_validate.py --tags "1girl, solo, long_hair"
     # NL 段也一起算 token
     python anima_validate.py --tagger-json x.json --nl "Place the subject slightly right of center."
-    # 不受 512 约束的通道（扩写分支）：只查形式，不做长度判定
-    python anima_validate.py --tags "1girl, solo, ..." --no-token-limit
 
 退出码: 0=已实现的检查项通过, 1=形式/冲突/预算/无法精确计数等问题, 2=命令行参数错误
 （带 --no-token-limit 时跳过长度判定，仍检查形式、冲突及无法表示的字符）
@@ -22,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -67,6 +81,429 @@ def count_tokens(text: str) -> tuple[int | None, str]:
     rough = len(re.findall(r"[A-Za-z0-9]+|[^\sA-Za-z0-9]", text))
     return rough, "estimate(rough)"
 
+
+# ---------------------------------------------------------------- Krea 2 通道
+#
+# 事实依据：
+#   * krea-ai/krea-2 docs/prompting.md：推荐自然语言、长而具体的描述；要渲染的文字加引号。
+#   * krea-ai/krea-2 docs/expansion.txt：one cohesive paragraph，无 bullet / JSON / Markdown；
+#     Faithfulness First，不添用户没暗示过的物体。
+#   * 长度：Krea 2 **没有 512 或字数上限**。ComfyUI 侧
+#     comfy/text_encoders/qwen3vl.py 给 Qwen3-VL 分词器的 max_length 是 99999999（不截断），
+#     所以这里只报告词数/token，不拿长度判失败。
+#
+# 分词器：随附 Qwen2.5 的 tokenizer.json（与 Qwen3-VL 同一套 BPE，词表 151k 级别），
+#         计数与实际 Qwen3-VL 分词器差异通常在 ±1% 内，用于参考足够。
+
+
+def count_tokens_qwen(text: str) -> tuple[int | None, str]:
+    """按 Qwen BPE 计数（Krea 2 文本通道）。找不到分词器返回 (None, 'unavailable')。
+
+    查找顺序：
+      ① 环境变量 KREA2_TOKENIZER
+      ② 仓库 models/qwen_tokenizer/tokenizer.json
+      ③ ~/.cache/anima-tagger/models/qwen_tokenizer/tokenizer.json
+    """
+    cand: list[Path] = []
+    if env := os.environ.get("KREA2_TOKENIZER"):
+        cand.append(Path(env))
+    cand.append(REPO / "models" / "qwen_tokenizer" / "tokenizer.json")
+    cand.append(Path.home() / ".cache" / "anima-tagger" / "models" / "qwen_tokenizer" / "tokenizer.json")
+    try:
+        from tokenizers import Tokenizer  # type: ignore
+        for p in cand:
+            if p.exists():
+                tok = Tokenizer.from_file(str(p))
+                return len(tok.encode(text, add_special_tokens=False).ids), "qwen-sp(≈qwen3vl)"
+    except Exception:
+        pass
+    return None, "unavailable"
+
+
+# 质量吹捧词：官方示例里一个都没有；它们只会稀释信息密度。
+KREA2_QUALITY_WORDS = (
+    "masterpiece", "best quality", "worst quality", "low quality", "high quality",
+    "ultra detailed", "ultra-detailed", "hyperdetailed", "hyper detailed",
+    "highly detailed", "insanely detailed", "extremely detailed", "perfect anatomy",
+    "8k", "4k", "16k", "highres", "award winning", "award-winning",
+    "trending on artstation", "best on civitai",
+)
+
+_CJK_RE = re.compile(
+    r"[\u3000-\u303f\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff"
+    r"\uff00-\uffef\uac00-\ud7af]"
+)
+
+# 负向句：Krea 2 没有独立负向通道（Turbo 直接 CFG=0）。
+# 短稿里不写；长文档（编辑主视觉）按惯例集中写成「约束段」——所以只提示，不判错。
+_NEGATIVE_NOUNS = ("text", "watermark", "logo", "signature", "blur", "background",
+                   "border", "frame", "caption", "ui", "people")
+
+# 动作写太细的迹象：把「人在干嘛」拆成一堆肢体动作，会把模型的整体姿态先验拆碎，
+# 俯拍/仰拍时还会退化回最常见的姿态（seiza → 半蹲）。只提示，不判错。
+_POSE_PART_RE = re.compile(
+    r"\b(shins?|ankles?|insteps?|pelvis|heels?|forearms?|wrists?|knuckles?|elbows?|spine)\b",
+    re.I,
+)
+_POSE_COORD_PATS = (
+    (r"tucked (?:beneath|under)", "tucked beneath"),
+    (r"flat on the (?:stone|floor|ground|water)", "flat on the ground"),
+    (r"(?:down|resting|settled) (?:on|onto) (?:her|the) heels", "hips on heels"),
+    (r"directly above (?:her|his|their) hips", "shoulders above hips"),
+    (r"bent (?:slightly )?(?:forward )?(?:at|from) the (?:waist|hips)", "bent at the waist"),
+)
+
+# 「肢体小动作」：手臂走向、手指怎么勾、重心落哪 —— 施工说明，不是「在干嘛」。
+_LIMB_MOTION_PATS = (
+    (r"\b(?:her|his|their|the) arms? (?:reaches?|reaching|extends?|extending|crosses|crossing|"
+     r"comes?|coming|swings?|swinging|rests?|resting|slides?|sliding)", "arm trajectory"),
+    (r"\b(?:reaches?|reaching|extends?|extending) (?:toward|towards|out)\b", "reaching out"),
+    (r"\bhooked (?:through|around|over)\b", "hooked through"),
+    (r"\bfingers? (?:curl|curls|curling|wrap|wraps|wrapping|grip|grips|gripping)\b", "fingers gripping"),
+    (r"\b(?:shifts?|shifting|leans?|leaning) (?:her|his|their) weight\b", "weight shifted"),
+    (r"\b(?:one|both) hands? (?:on|at|resting|gripping|holding)\b", "hand placement"),
+    (r"\bsits? (?:on|back on) (?:her|his|their) heels\b", "sits on heels"),
+    (r"\bbends? (?:slightly )?(?:forward|over) (?:at|from) the (?:waist|hips)\b", "bends at the waist"),
+)
+
+
+def check_pose_over_spec(body: str, hints: list[str]) -> None:
+    """动作写太细只提示：只写「人在干嘛」，肢体怎么摆交给模型。"""
+    parts = sorted({m.group(1).lower() for m in _POSE_PART_RE.finditer(body)})
+    coords = [label for pat, label in _POSE_COORD_PATS if re.search(pat, body, re.I)]
+    limb = [label for pat, label in _LIMB_MOTION_PATS if re.search(pat, body, re.I)]
+    if len(parts) + len(coords) >= 3:
+        hits = ", ".join(parts[:6] + coords[:4])
+        hints.append(
+            "动作写成了解剖图（" + hits + "）：身体部位/坐标 ≥3 处，"
+            "模型会把姿态先验拆碎、退化回最常见的那一个（seiza → 半蹲/单膝）。"
+            "只写人在干嘛（handing over a cup / upright, facing the camera），肢体怎么摆交给模型"
+        )
+    if len(limb) >= 2:
+        hits = ", ".join(limb[:4])
+        hints.append(
+            "动作拆到肢体了（" + hits + "）：手臂走向、手指怎么勾、重心落哪都算施工说明，"
+            "模型会同时做几件互相打架的事。压成一句「谁在干嘛」，只写一处"
+        )
+
+# 「白垩光」母题的特征写法：默认一个都不许出现，只有用户点名（--style baieguang）才放行。
+# HARD = 一出现基本可以断定套了编辑版式；SOFT = 正常摄影词汇也可能用到，只提示不判错。
+_BAIEGUANG_HARD = (
+    "infinite pure-white", "infinite white", "pure-white void", "infinite white field",
+    "percent of the image", "no more than one percent", "typography system",
+    "registration mark", "graduation marks", "controlled glitch", "material progression",
+    "editorial key visual", "editorial design plate", "ultra-premium", "printed poster",
+    "letterspaced", "letter-spaced", "gold leaf", "strict hierarchy", "quiet black area",
+    "titled",
+)
+_BAIEGUANG_SOFT = ("negative space", "halftone", "color hierarchy")
+
+# 「AURORAL（极光旧梦）」风格 LoRA：六段式 + 结尾定妆句。
+# 定妆句是逐字固定文本——漏写/改写/挪位置都会让脸部光影跑掉，所以 --style auroral 时判错。
+AURORAL_TAIL = ("soft even frontal fill light on the face, both eyes clearly lit and visible, "
+                "no shadow crossing the face")
+
+
+def _squash(text: str) -> str:
+    """折叠空白、统一小写、去掉尾部的句读，用于逐字比对固定句。"""
+    s = re.sub(r"\s+", " ", (text or "").strip().lower())
+    s = s.replace(" ,", ",").replace(" .", ".")
+    return s.rstrip(" .;,")
+
+
+# ---------------------------------------------------------------- 画幅比例
+#
+# 硬规则：**第一句就要报画幅**（wide 2:1 banner / tall 3:4 poster / square 1:1）。
+# 理由：比例是构图的地基，埋在从句里等于没写——模型会按自己的默认比例去猜。
+
+_COMMON_RATIOS = ((1, 1), (5, 4), (4, 3), (3, 2), (16, 9), (2, 1), (21, 9), (64, 27),
+                  (3, 4), (2, 3), (9, 16), (1, 2), (4, 5))
+
+_WORD_NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+             "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+             "eleven": 11, "twelve": 12, "sixteen": 16}
+
+_WORD_NUM_PAT = "|".join(sorted(_WORD_NUM, key=len, reverse=True))
+
+
+def image_size(path: Path | str) -> tuple[int, int] | None:
+    """读图片像素尺寸；PIL 不可用或读不出就返回 None。"""
+    try:
+        from PIL import Image  # type: ignore
+        with Image.open(path) as im:
+            return im.size
+    except Exception:
+        return None
+
+
+def describe_ratio(w: int, h: int) -> tuple[int, int, float, tuple[int, int]]:
+    """返回 (约分后 w, 约分后 h, 宽高比, 最接近的常见比例)。"""
+    g = math.gcd(w, h) or 1
+    val = w / h
+    best = min(_COMMON_RATIOS, key=lambda r: abs(r[0] / r[1] - val))
+    return w // g, h // g, val, best
+
+
+def find_declared_ratios(text: str) -> list[tuple[int, int, int, str]]:
+    """找出提示词里声明的画幅比例，返回 [(位置, w, h, 原文)]，按出现顺序。"""
+    found: list[tuple[int, int, int, str]] = []
+    for m in re.finditer(r"\b(\d{1,2})\s*[:x×]\s*(\d{1,2})\b", text):
+        a, b = int(m.group(1)), int(m.group(2))
+        if 1 <= a <= 32 and 1 <= b <= 32 and not (a == b == 0):
+            found.append((m.start(), a, b, m.group(0)))
+    for m in re.finditer(rf"\b({_WORD_NUM_PAT})\s+to\s+({_WORD_NUM_PAT})\b", text, re.I):
+        found.append((m.start(), _WORD_NUM[m.group(1).lower()],
+                      _WORD_NUM[m.group(2).lower()], m.group(0)))
+    if not found:
+        m = re.search(r"\bsquare\b", text, re.I)
+        if m:
+            found.append((m.start(), 1, 1, m.group(0)))
+    found.sort(key=lambda x: x[0])
+    return found
+
+
+def check_aspect(body: str, problems: list[str], hints: list[str],
+                 image_path: Path | str | None = None) -> None:
+    """画幅规则：第一句必须报比例；给了原图还要核对比例一致。"""
+    first = re.split(r"(?<=[.!?])\s+", body.strip(), maxsplit=1)[0]
+    in_first = find_declared_ratios(first)
+    anywhere = find_declared_ratios(body)
+
+    if not anywhere:
+        problems.append("没写画幅比例：第一句要交代画幅（如 `a wide 2:1 banner` / "
+                        "`a tall 3:4 poster` / `a square 1:1 cover`），否则比例靠模型猜")
+    elif not in_first:
+        problems.append(f"画幅比例只写在后文（{anywhere[0][3]!r}）："
+                        "必须放进第一句，和媒介/主体一起交代")
+
+    size = image_size(image_path) if image_path else None
+    if image_path and size is None:
+        hints.append(f"读不出图片尺寸，跳过画幅一致性检查：{image_path}")
+    if not size:
+        return
+
+    w, h = size
+    rw, rh, val, best = describe_ratio(w, h)
+    orient = "wide" if val > 1.15 else ("tall" if val < 0.87 else "square")
+    label = f"{w}×{h} → {val:.2f}:1 ≈ {best[0]}:{best[1]}（{orient}）"
+    hints.append(f"原图 {label}")
+
+    if not anywhere:
+        return
+    a, b = anywhere[0][1], anywhere[0][2]
+    head = body[max(0, anywhere[0][0] - 12):anywhere[0][0]].lower()
+    if val < 0.87 and re.search(r"\bwide\s*$", head):
+        problems.append(f"画幅方向写反：原图是竖图（{val:.2f}:1），提示词写成 wide {a}:{b}")
+    elif val > 1.15 and re.search(r"\btall\s*$", head):
+        problems.append(f"画幅方向写反：原图是横图（{val:.2f}:1），提示词写成 tall {a}:{b}")
+    err = abs((a / b) - val) / val
+    if err > 0.04:
+        problems.append(f"画幅不符：原图 {label}，提示词写的是 {a}:{b}"
+                        f"（差 {err * 100:.1f}%，超过 4% 容差）")
+    else:
+        hints.append(f"画幅一致：提示词 {a}:{b} ≈ 原图 {val:.2f}:1")
+
+
+def check_krea2(text: str, image_path: Path | str | None = None, style: str = "none") -> tuple[list[str], list[str]]:
+    """Krea 2 提示词的确定性形式检查（不判断"像不像原图"）。
+
+    返回 (problems, hints)：problems 会让退出码变 1；hints 只是建议。
+    """
+    problems: list[str] = []
+    hints: list[str] = []
+    body = (text or "").strip()
+    if not body:
+        return ["提示词为空"], []
+
+    # ⓪ 画幅比例（第一句必须报）
+    check_aspect(body, problems, hints, image_path)
+
+    # ① 字符集：全英文 ASCII
+    cjk = sorted(set(_CJK_RE.findall(body)))
+    if cjk:
+        problems.append("含中日韩/全角字符：" + " ".join(cjk[:12])
+                        + "；Krea 2 训练分布是英文，请改写成英文")
+    weird = sorted({c for c in body if ord(c) > 127} - set(cjk))
+    if weird:
+        problems.append("含非 ASCII 字符：" + " ".join(repr(c) for c in weird[:12]))
+
+    # ② 权重 / 控制语法
+    if re.search(r"\(\s*[^()]{1,80}:\s*-?[0-9]*\.?[0-9]+\s*\)", body):
+        problems.append("含权重语法 (tag:1.2)——Krea 2 不解析，会被当普通文字")
+    if "((" in body or "))" in body:
+        problems.append("含嵌套括号 ((tag))")
+    if re.search(r"\bBREAK\b", body):
+        problems.append("含 BREAK 分隔指令")
+    if re.search(r"\[[a-z0-9][a-z0-9 _-]{0,30}\]", body):
+        problems.append("含 [tag] 形式的权重括号")
+
+    # ③ 质量吹捧词
+    low = body.lower()
+    hits = sorted({w for w in KREA2_QUALITY_WORDS
+                   if re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", low)})
+    if hits:
+        problems.append("含质量吹捧词：" + ", ".join(hits) + "；改成具体材质/光线/工艺")
+
+    # ④ Danbooru 标签流混入
+    leaks: list[str] = []
+    if re.search(r"\b\d+\+?(?:girls?|boys?|others?)\b", low):
+        leaks.append("人数标签(1girl/2girls)")
+    if re.search(r"\bsolo\b", low):
+        leaks.append("solo")
+    if re.search(r"\brating\s*:", low):
+        leaks.append("rating 分级")
+    if re.search(r"\blooking at viewer\b", low):
+        leaks.append("looking at viewer")
+    if re.search(r"\b[a-z]{2,}_[a-z]{2,}\b", body):
+        leaks.append("下划线标签(long_hair)")
+    if leaks:
+        problems.append("混入 Danbooru 标签流：" + ", ".join(dict.fromkeys(leaks))
+                        + "；请翻译成自然语言")
+
+    # ④b 白垩光母题泄漏：默认判错，点名 --style baieguang 才放行
+    def _marker(m: str) -> bool:
+        # titled 按整词匹配，避免误伤 untitled / entitled
+        return bool(re.search(r"\btitled\b", low)) if m == "titled" else m in low
+
+    hard_hits = [m for m in _BAIEGUANG_HARD if _marker(m)]
+    soft_hits = [m for m in _BAIEGUANG_SOFT if m in low]
+    pct_n = max(
+        len(re.findall(r"\b\d{1,3}(?:\.\d+)?\s*(?:%|percent)\b", low)),
+        low.count("percent"),
+        low.count("per cent"),
+    )
+    if style == "baieguang":
+        if hard_hits or soft_hits:
+            hints.append("已启用白垩光母题包：「" + ", ".join(hard_hits + soft_hits) + "」放行")
+        if pct_n:
+            hints.append(f"白垩光模式：{pct_n} 处百分比按版式语言放行")
+    else:
+        if hard_hits:
+            problems.append("出现白垩光/编辑版式风格件：" + ", ".join(hard_hits)
+                            + "；默认骨架不许用。确认用户点名了才加 --style baieguang，否则删掉")
+        if pct_n:
+            problems.append(f"写了 {pct_n} 处百分比：默认骨架不写百分比，"
+                            "改成自然语言的颜色/占幅描述（白垩光模式才允许）")
+        if soft_hits:
+            hints.append("出现「" + ", ".join(soft_hits) + "」：可能是原图真实元素，"
+                         "确认能在图上指认；不要为了版式感硬加")
+
+    # ⑤ 负向内容
+    if re.search(r"(?i)\bnegative\s*(?:prompt)?\s*:", body):
+        problems.append("含独立的负向提示词字段；Krea 2 没有这个入口，整块删掉")
+    neg = [n for n in _NEGATIVE_NOUNS
+           if re.search(rf"(?i)\b(?:no|without)\s+(?:any\s+)?{n}s?\b", body)]
+    if neg:
+        hints.append("出现 no/without（" + ", ".join(neg) + "）：只放在最后一条约束句里；"
+                     "不要散落到其他段")
+
+    # ⑥ 引号配对（要渲染的文字才加引号）
+    if body.count('"') % 2:
+        problems.append("英文引号不配对；要渲染的文字请成对加引号")
+
+    # ⑦ 结尾标点（AURORAL 定妆句不带句号，逐字命中时放行）
+    tail_ok = False
+    if style == "auroral":
+        norm_body = _squash(body)
+        norm_want = _squash(AURORAL_TAIL)
+        if norm_body.endswith(norm_want):
+            tail_ok = True
+            hints.append("AURORAL 定妆句已就位：最后一行逐字命中")
+        elif norm_want in norm_body:
+            problems.append(
+                "AURORAL 定妆句不在最后：它必须是整条提示词的最后一个句子"
+                "（约束句放它前面），否则脸部光影会跑")
+        else:
+            problems.append(
+                "缺 AURORAL 结尾定妆句：最后一行逐字加 `" + AURORAL_TAIL + "`"
+                "（不改写、不翻译、不加句号）")
+
+    # ⑦b 结尾标点
+    tail = body.rstrip()
+    if tail_ok:
+        pass
+    elif tail.endswith(","):
+        problems.append("结尾是逗号；提示词要以句号收尾")
+    elif not tail.endswith((".", "!", "?", '"')):
+        problems.append("结尾不是英文句号/感叹号/问号")
+
+    # ⑧ 段落：短稿 1~2 段；长文档 18~26 段都正常，这里只提示
+    blanks = body.count("\n\n")
+    if blanks >= 2:
+        hints.append(f"共 {blanks + 1} 段：默认六段式 6~9 段 / 白垩光长文档 18~26 段，"
+                     "确认你走的是哪一档")
+    if style == "auroral" and blanks + 1 < 6:
+        hints.append(f"只有 {blanks + 1} 段：六段式要求主体 / 镜头 / 光线 / 背景 / 色调 / 风格"
+                     "各自成段，再加约束与定妆句")
+
+    # ⑨ 动作写成解剖图（只提示，不判错）
+    check_pose_over_spec(body, hints)
+
+    return problems, hints
+
+
+def krea2_main(args) -> int:
+    """Krea 2 目标的校验主流程：形式检查 + 信息量报告（长度默认不设限）。"""
+    text = (args.nl or "").strip()
+    limit = args.max_tokens or 0            # 0 = 不设上限
+    enforce = bool(limit) and not args.no_token_limit
+
+    if args.edit:
+        hints_prefix_edit = True
+    else:
+        hints_prefix_edit = False
+    problems, hints = check_krea2(text, image_path=args.image, style=args.style)
+    if hints_prefix_edit:
+        hints.insert(0, "改图模式：除被点名替换/新增的那一项外，其余元素都必须能逐项对应原图；"
+                        "确认没有新增原图不存在的道具、结构或场景")
+
+    n_tok, how = count_tokens_qwen(text)
+    words = len(re.findall(r"[A-Za-z0-9']+", text))
+    if n_tok is None and limit:
+        problems.append("Qwen 分词器不可用：无法核算 --max-tokens 预算"
+                        "（运行 tools/setup.py 下载 models/qwen_tokenizer，或设 KREA2_TOKENIZER）")
+    elif n_tok is not None and enforce and n_tok > limit:
+        problems.append(
+            f"超出 --max-tokens 预算：{n_tok} > {limit}；按 "
+            "「背景装饰 → 同义重复 → 废话 → 次要材质」顺序压缩，保住主体锚点")
+
+    if args.json:
+        print(json.dumps({
+            "target": "krea2",
+            "style": args.style,
+            "edit_mode": bool(args.edit),
+            "tokens": {"count": n_tok, "method": how, "limit": limit or None,
+                       "limit_enforced": enforce,
+                       "over_by": max(0, (n_tok or 0) - limit) if limit else 0},
+            "words": words,
+            "image": (str(args.image) if args.image else None),
+            "hooks": {"problems": problems, "hints": hints},
+            "problems": problems,
+            "text": text,
+        }, ensure_ascii=False, indent=2))
+        return 1 if problems else 0
+
+    n_par = 1 + text.count("\n\n") if text else 0
+    line = f"[krea2] {words} 词 · {n_tok if n_tok is not None else '?'} token（{how}）· {n_par} 段"
+    if limit:
+        line += f"　·　预算 {limit}"
+    print(line)
+    if not limit:
+        print("[说明] Krea 2 没有 512 或字数上限，这里只报信息量，不拦长度；"
+              "要卡长度请显式加 --max-tokens N")
+    if hints:
+        print("\n[提示]")
+        for h in hints:
+            print("  ~ " + h)
+    if problems:
+        print("\n[待处理]")
+        for p in problems:
+            print("  ! " + p)
+    else:
+        print("\n通过：形式检查合格。")
+    return 1 if problems else 0
+
+
 # ---------------------------------------------------------------- 规范化
 
 def normalize_tag(t: str) -> str:
@@ -109,16 +546,17 @@ def check_format(tags: list[str], nl: str = "", expansion: bool = False) -> list
     return issues
 
 
-def check_tokens(count: int, method: str, tag_count: int, enforce: bool) -> list[str]:
+def check_tokens(count: int, method: str, tag_count: int, enforce: bool,
+                 limit: int = TOKEN_LIMIT) -> list[str]:
     issues = []
     if enforce and method.startswith("estimate"):
         issues.append("分词器不可用：当前只有粗略估算，不能确认预算合格；请运行 tools/setup.py 检查环境")
     if "+unk" in method:
         issues.append("文本含当前 T5 词表无法表示的字符；请检查字符并使用规范英文")
-    if enforce and count > TOKEN_LIMIT:
+    if enforce and count > limit:
         hint = ("标签层本身超限：保护用户明确锚点，优先删冗余、次要及低置信度标签"
-                if tag_count > TOKEN_LIMIT else "优先精简 NL；仍超限时保护用户锚点并精简次要标签")
-        issues.append(f"token 超预算：{count} > {TOKEN_LIMIT}；tag 层 {tag_count}；{hint}")
+                if tag_count > limit else "优先精简 NL；仍超限时保护用户锚点并精简次要标签")
+        issues.append(f"token 超预算：{count} > {limit}；tag 层 {tag_count}；{hint}")
     return issues
 
 # ---------------------------------------------------------------- 上位词折叠
@@ -414,14 +852,15 @@ def per_record(args) -> int:
         issues = check_format(folded, args.nl, args.no_token_limit)
         full_text = f"{text},\n\n{args.nl}" if text and args.nl else (text or args.nl)
         n_tok, how = count_tokens(full_text)
-        issues.extend(check_tokens(n_tok, how, count_tokens(text)[0], not args.no_token_limit))
+        limit = args.max_tokens or TOKEN_LIMIT
+        issues.extend(check_tokens(n_tok, how, count_tokens(text)[0], args.enforce_limit, limit))
         if conflicts or issues:
             rc = 1
         rows.append({
             "image": Path(rec.get("image", "?")).name,
             "in": len(tags), "folded": len(folded), "dropped": len(drops),
             "tokens": n_tok, "token_method": how,
-            "token_limit_enforced": not args.no_token_limit,
+            "token_limit_enforced": args.enforce_limit,
             "is_multi": is_multi, "markers": markers,
             "conflicts": [f"{c['slot']}: " + " | ".join(c["candidates"]) for c in conflicts],
             "removed_ratings": removed_ratings, "problems": issues,
@@ -438,16 +877,29 @@ def main() -> int:
             pass
 
     ap = argparse.ArgumentParser()
-    src = ap.add_mutually_exclusive_group(required=True)
+    ap.add_argument("--target", choices=("anima", "krea2"), default=None,
+                    help="目标模型：krea2=英文自然语言（默认产出目标）；anima=Danbooru 标签流＋NL；"
+                         "不指定时：只给 --nl/--nl-file 走 krea2，给了 tag 输入走 anima")
+    src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument("--tagger-json", type=str, help="pixai_tagger.py --json 的输出文件路径，支持 '-' 表示从标准输入 stdin 读取")
     src.add_argument("--tags", help="逗号分隔的 tag 串")
     nl_src = ap.add_mutually_exclusive_group()
-    nl_src.add_argument("--nl", default="", help="自然语言段（一起算 token）")
-    nl_src.add_argument("--nl-file", type=Path, help="从文件读取自然语言或扩写长稿（不含标签段）")
+    nl_src.add_argument("--nl", default="", help="自然语言段；--target krea2 时即完整成品提示词")
+    nl_src.add_argument("--nl-file", type=Path, help="从文件读取自然语言或长稿（不含标签段）")
     ap.add_argument("--multi", action="store_true", help="强制多人模式（正常会自动探测）")
+    ap.add_argument("--enforce-limit", action="store_true",
+                    help="anima 通道：重新启用 512 token 拦截（krea2 通道默认不设长度）")
     ap.add_argument("--no-token-limit", action="store_true",
-                    help="跳过 512 token 预算判定（扩写分支用：目标通道不受 T5 上限约束）；"
-                         "规范化、上位词折叠与槽位冲突照常检查，仍会打印 token 数仅供参考")
+                    help="放行长度：anima 无变化；krea2 用于把显式 --max-tokens 降级为提示")
+    ap.add_argument("--max-tokens", type=int, default=0,
+                    help="可选：krea2 通道卡一个长度预算（默认 0 = 不设限，Krea 2 无 512 限制）")
+    ap.add_argument("--image", type=Path, default=None,
+                    help="原图路径：核对提示词里的画幅比例是否与图片一致（反推时强烈建议带上）")
+    ap.add_argument("--edit", action="store_true",
+                    help="改图模式：只替换/只新增时用；会提醒逐项对照原图，确认没有新增原图不存在的道具、结构或场景")
+    ap.add_argument("--style", choices=("none", "baieguang", "auroral"), default="none",
+                    help="风格开关：none=默认只用骨架；auroral=极光旧梦 LoRA 六段式（额外要求结尾定妆句逐字、"
+                         "并在最后一行）；baieguang=用户点名白垩光/白垩纪风格，启用母题元素包")
     ap.add_argument("--per-record", action="store_true",
                     help="输入是 pixai_tagger 的多图 JSON 时，逐张图分别校验（E2E 用）")
     ap.add_argument("--proposed", type=Path,
@@ -456,6 +908,40 @@ def main() -> int:
     args = ap.parse_args()
     if args.nl_file:
         args.nl = read_text_sniff(args.nl_file)
+
+    # 只给 --image：量图模式——反推第一步，先把原图比例量出来
+    if args.image and not (args.nl or "").strip() and not (args.tagger_json or args.tags):
+        size = image_size(args.image)
+        if size is None:
+            print(f"[错误] 读不出图片尺寸：{args.image}", file=sys.stderr)
+            return 2
+        w, h = size
+        rw, rh, val, best = describe_ratio(w, h)
+        orient = "wide" if val > 1.15 else ("tall" if val < 0.87 else "square")
+        if args.json:
+            print(json.dumps({"image": str(args.image), "width": w, "height": h,
+                              "ratio": round(val, 4),
+                              "suggested": f"{best[0]}:{best[1]}", "orient": orient},
+                             ensure_ascii=False, indent=2))
+        else:
+            print(f"[画幅] {w}×{h} → {val:.3f}:1 ≈ {best[0]}:{best[1]}（{orient}）")
+            print(f"第一行照这个写：A {orient} {best[0]}:{best[1]} ...（与原图差 >4% 判失败）")
+        return 0
+
+    # 没显式指定目标时按输入推断：纯自然语言 → krea2；带 tag 输入 → anima
+    if args.target is None:
+        args.target = ("krea2" if (args.nl or "").strip() and not (args.tagger_json or args.tags)
+                       else "anima")
+
+    if args.target == "krea2":
+        if not (args.nl or "").strip():
+            print("[错误] --target krea2 需要 --nl 或 --nl-file 传入成品提示词", file=sys.stderr)
+            return 2
+        return krea2_main(args)
+
+    if not (args.tagger_json or args.tags):
+        print("[错误] --target anima 需要 --tagger-json 或 --tags", file=sys.stderr)
+        return 2
 
     if args.per_record and args.tagger_json:
         return per_record(args)
@@ -514,8 +1000,9 @@ def main() -> int:
     text = f"{tag_text},\n\n{args.nl}" if (tag_text and args.nl) else (tag_text or args.nl)
     n_tok, how = count_tokens(text)
     tag_tok, _ = count_tokens(tag_text)
+    limit = args.max_tokens or TOKEN_LIMIT
     problems.extend(check_format(folded, args.nl, args.no_token_limit))
-    problems.extend(check_tokens(n_tok, how, tag_tok, not args.no_token_limit))
+    problems.extend(check_tokens(n_tok, how, tag_tok, args.enforce_limit, limit))
     if conflicts:
         problems.append(f"{len(conflicts)} 个槽位有多值，需人工/看图定夺")
 
@@ -531,9 +1018,9 @@ def main() -> int:
         "conflicts": conflicts,
         "final_tags": folded,
         "final_text": text,
-        "tokens": {"count": n_tok, "method": how, "limit": TOKEN_LIMIT,
-                   "limit_enforced": not args.no_token_limit,
-                   "over_by": max(0, (n_tok or 0) - TOKEN_LIMIT),
+        "tokens": {"count": n_tok, "method": how, "limit": limit,
+                   "limit_enforced": args.enforce_limit,
+                   "over_by": max(0, (n_tok or 0) - limit),
                    "tag_layer_only": tag_tok},
         "audit": audit,
         "problems": problems,
@@ -559,12 +1046,12 @@ def main() -> int:
             print("\n[槽位冲突 · 需人工定夺]")
             for c in conflicts:
                 print(f"  * {c['slot']}: {' | '.join(c['candidates'])}")
-        if args.no_token_limit:
-            tok_line = f"\n[token] {n_tok} （{how}） / 上限 {TOKEN_LIMIT}　·　--no-token-limit：本分支不校验长度"
-        else:
-            tok_line = f"\n[token] {n_tok} （{how}） / 上限 {TOKEN_LIMIT}"
-        if tag_tok is not None and not args.no_token_limit:
-            tok_line += f"　·　tag 层 {tag_tok}　→　NL 参考余额 {max(0, TOKEN_LIMIT - tag_tok)}（分隔符也占预算）"
+        tok_line = f"\n[token] {n_tok} （{how}） / 参考上限 {limit}"
+        if tag_tok is not None:
+            tok_line += f"　·　tag 层 {tag_tok}　→　NL 参考余额 {max(0, limit - tag_tok)}（分隔符也占预算）"
+        if n_tok > limit:
+            tok_line += ("　·　--enforce-limit：超限即拦截" if args.enforce_limit
+                         else f"　·　超出参考上限：只提示不拦截；T5 通道会在 {limit} 处截断尾部")
         print(tok_line)
         print("\n[最终 tag] " + SEP.join(folded))
         if args.nl:
